@@ -232,7 +232,11 @@
           <label for="fallbackToggle">Mesin cadangan bawaan</label>
           <input type="checkbox" id="fallbackToggle" checked />
         </div>
-        <p class="note" style="margin:8px 2px 0">Provider Meta &amp; Bansos memblokir panggilan langsung dari browser (CORS), jadi persona menjawab lewat mesin cadangan bawaan yang diberi label jelas di chat. Konfigurasi provider tetap tersimpan untuk jalur langsung (mis. endpoint lokal yang mengizinkan CORS).</p>
+        <div class="switch-row">
+          <label for="bridgeToggle">Jembatan Telegram (grup Kantor AI Muse)</label>
+          <input type="checkbox" id="bridgeToggle" checked />
+        </div>
+        <p class="note" style="margin:8px 2px 0">Kalau jembatan Telegram aktif, pesan ke ManyMuse / MM1 / MM2 / MM3 diteruskan ke grup Telegram lewat bot Kantor AI Bridge, dan balasan Muse yang asli tampil di chat ini. Provider Meta &amp; Bansos memblokir panggilan langsung dari browser (CORS), jadi kalau jembatan mati, persona menjawab lewat mesin cadangan bawaan yang diberi label jelas di chat.</p>
       </section>
       <section class="side-sec sec-tasks">
         <h2>Papan tugas</h2>
@@ -484,8 +488,21 @@ function ensureIdentity(personas){
 var personas = ensureIdentity(load(LS.personas, defaultPersonas));
 var messages = load(LS.messages, seedMessages);
 var tasks = load(LS.tasks, function(){ return []; });
-var settings = load(LS.settings, function(){ return { fallback:true }; });
+var settings = load(LS.settings, function(){ return { fallback:true, bridge:true }; });
 if (typeof settings.fallback !== "boolean") settings.fallback = true;
+if (typeof settings.bridge !== "boolean") settings.bridge = true;
+
+/* Jembatan Telegram: Worker yang meneruskan pesan web ke grup Kantor AI Muse
+   dan mengembalikan balasan Muse yang asli. Hanya 4 persona bawaan yang punya
+   bot Telegram; persona tambahan (custom) tidak lewat jembatan. */
+var BRIDGE_URL = "https://kantor-ai-bridge.agent-e47a5719-d6a1-4078-bc0f-fa2abdef3ffa.workers.dev";
+var PERSONA_TELEGRAM = {
+  "ManyMuse": "ManyMuseBot",
+  "ManyMuse 1": "ManyMuse1Bot",
+  "ManyMuse 2": "ManyMuse2Bot",
+  "ManyMuse 3": "ManyMuse3Bot"
+};
+var pendingBridge = {}; /* taskId -> { persona, sinceId, startedAt } */
 persistAll();
 
 function persistAll(){
@@ -682,6 +699,72 @@ function directCall(persona, taskText, timeoutMs){
   });
 }
 
+/* Jembatan Telegram: kirim tugas ke grup Kantor AI Muse lewat Worker,
+   lalu tunggu balasan Muse yang asli. Mengembalikan {ok, text} atau
+   {ok:false, reason}. Hanya untuk 4 persona bawaan (punya bot Telegram). */
+function bridgeCall(persona, taskText){
+  var username = PERSONA_TELEGRAM[persona.name];
+  if (!username) return Promise.resolve({ ok:false, reason:"persona ini tidak punya bot Telegram" });
+  return fetch(BRIDGE_URL + "/api/send", {
+    method:"POST", headers:{ "Content-Type":"application/json" },
+    body: JSON.stringify({ persona:persona.name, personaUsername:username, text:taskText })
+  }).then(function(res){
+    if (!res.ok) return { ok:false, reason:"jembatan Telegram tidak merespons (HTTP "+res.status+")" };
+    return res.json().then(function(d){
+      if (d && d.ok) return { ok:true, sentId:d.id || 0 };
+      return { ok:false, reason:(d && d.error) || "jembatan menolak kirim" };
+    }, function(){ return { ok:false, reason:"respons jembatan tidak terbaca" }; });
+  }).catch(function(){
+    return { ok:false, reason:"jembatan Telegram tidak terjangkau" };
+  });
+}
+function bridgePoll(persona, sinceId, timeoutMs){
+  var start = Date.now();
+  return new Promise(function(resolve){
+    function tick(){
+      var url = BRIDGE_URL + "/api/messages?since=" + encodeURIComponent(sinceId)
+        + "&persona=" + encodeURIComponent(persona.name);
+      fetch(url).then(function(res){
+        if (!res.ok) throw new Error("http "+res.status);
+        return res.json();
+      }).then(function(d){
+        var list = (d && d.messages) || [];
+        if (list.length) return resolve({ ok:true, text:String(list[0].text||""), lastId:list[list.length-1].id });
+        if (Date.now() - start > (timeoutMs || 180000)) return resolve({ ok:false, reason:"timeout" });
+        setTimeout(tick, 3000);
+      }).catch(function(){
+        if (Date.now() - start > (timeoutMs || 180000)) return resolve({ ok:false, reason:"timeout" });
+        setTimeout(tick, 3000);
+      });
+    }
+    tick();
+  });
+}
+/* Poll latar untuk tugas yang masih MENUNGGU balasan Telegram. */
+setInterval(function(){
+  var keys = Object.keys(pendingBridge);
+  if (!keys.length) return;
+  keys.forEach(function(taskId){
+    var p = pendingBridge[taskId];
+    var persona = personaById(p.personaId);
+    if (!persona) { delete pendingBridge[taskId]; return; }
+    fetch(BRIDGE_URL + "/api/messages?since=" + encodeURIComponent(p.sinceId)
+      + "&persona=" + encodeURIComponent(persona.name))
+      .then(function(res){ return res.ok ? res.json() : null; })
+      .then(function(d){
+        var list = (d && d.messages) || [];
+        if (!list.length) return;
+        var last = list[list.length-1];
+        pushMessage({ authorId:persona.id, authorName:persona.name, kind:"chat",
+                      text:String(last.text||""), engine:"Telegram — "+persona.name+" (grup Kantor AI Muse)" });
+        var t = tasks.find(function(x){ return x.id===taskId; });
+        if (t){ t.status="DONE"; t.finishedAt=Date.now(); save(LS.tasks, tasks); renderTasks(); }
+        pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"DONE — selesai." });
+        delete pendingBridge[taskId];
+      }).catch(function(){});
+  });
+}, 10000);
+
 var busy = false;
 function work(persona, taskText){
   var task = { id:uid(), assigneeId:persona.id, assigneeName:persona.name,
@@ -689,26 +772,62 @@ function work(persona, taskText){
   tasks.push(task); save(LS.tasks, tasks); renderTasks();
   pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"CLAIM — mengambil tugas ini." });
   setTyping(persona, true);
-  return directCall(persona, taskText).then(function(direct){
+  function finishDone(text, engine){
     setTyping(persona, false);
-    if (direct.ok){
-      pushMessage({ authorId:persona.id, authorName:persona.name, kind:"chat", text:direct.text,
-                    engine:providerLabel(persona)+" (panggilan langsung dari browser)" });
-      task.status="DONE"; task.finishedAt=Date.now();
-    } else if (settings.fallback){
+    pushMessage({ authorId:persona.id, authorName:persona.name, kind:"chat", text:text, engine:engine });
+    task.status="DONE"; task.finishedAt=Date.now();
+    save(LS.tasks, tasks); renderTasks();
+    pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"DONE — selesai." });
+  }
+  function finishFallback(reason){
+    setTyping(persona, false);
+    if (settings.fallback){
       pushMessage({ authorId:persona.id, authorName:persona.name, kind:"chat",
                     text:fallbackReply(persona, taskText),
-                    engine:"mesin cadangan bawaan — "+direct.reason });
+                    engine:"mesin cadangan bawaan — "+reason });
       task.status="DONE"; task.finishedAt=Date.now();
     } else {
       pushMessage({ authorId:persona.id, authorName:persona.name, kind:"warn",
-                    text:"Tidak bisa menjawab lewat "+providerLabel(persona)+": "+direct.reason
+                    text:"Tidak bisa menjawab lewat "+providerLabel(persona)+": "+reason
                       +". Nyalakan \"Mesin cadangan bawaan\" di panel Tim, perbaiki konfigurasi persona, atau pakai endpoint lokal yang mengizinkan CORS." });
       task.status="GAGAL"; task.finishedAt=Date.now();
     }
     save(LS.tasks, tasks); renderTasks();
     if (task.status==="DONE")
       pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"DONE — selesai." });
+  }
+  /* Jalur 1 — Jembatan Telegram (Muse asli di grup). */
+  if (settings.bridge && PERSONA_TELEGRAM[persona.name]){
+    return bridgeCall(persona, taskText).then(function(sent){
+      if (!sent.ok){
+        /* Jembatan tidak terjangkau: lanjut ke panggilan langsung / cadangan. */
+        return directCall(persona, taskText).then(function(direct){
+          if (direct.ok) finishDone(direct.text, providerLabel(persona)+" (panggilan langsung dari browser)");
+          else finishFallback(direct.reason);
+        });
+      }
+      pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status",
+                    text:"Terkirim ke grup Telegram — menunggu "+persona.name+" menjawab." });
+      return bridgePoll(persona, sent.sentId || 0, 180000).then(function(reply){
+        if (reply.ok){
+          finishDone(reply.text, "Telegram — "+persona.name+" (grup Kantor AI Muse)");
+        } else {
+          /* Belum ada balasan dalam 3 menit: tugas tetap terbuka, poll latar
+             akan menampilkan balasannya begitu masuk (tanpa jawaban palsu). */
+          setTyping(persona, false);
+          pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status",
+                        text:"MENUNGGU — belum ada balasan dari "+persona.name+" di grup Telegram. Cek grup atau tunggu; balasannya akan muncul di sini begitu masuk." });
+          task.status="MENUNGGU";
+          pendingBridge[task.id] = { personaId:persona.id, sinceId:sent.sentId || 0, startedAt:Date.now() };
+          save(LS.tasks, tasks); renderTasks();
+        }
+      });
+    });
+  }
+  /* Jalur 2 — panggilan langsung / mesin cadangan (persona tanpa bot Telegram). */
+  return directCall(persona, taskText).then(function(direct){
+    if (direct.ok) finishDone(direct.text, providerLabel(persona)+" (panggilan langsung dari browser)");
+    else finishFallback(direct.reason);
   });
 }
 function runQueue(jobs){
@@ -1056,17 +1175,25 @@ $("btnRevokeYes").addEventListener("click", function(){
 
 /* ---------------- pengaturan, export, reset ---------------- */
 $("fallbackToggle").checked = settings.fallback;
+$("bridgeToggle").checked = settings.bridge;
 function syncEngineChip(){
-  $("engineChip").textContent = settings.fallback
-    ? "Jawaban: mesin cadangan bawaan (provider blokir CORS)"
-    : "Jawaban: panggilan langsung saja (cadangan mati)";
+  $("engineChip").textContent = settings.bridge
+    ? "Jawaban: Muse asli via jembatan Telegram (grup Kantor AI Muse)"
+    : (settings.fallback
+      ? "Jawaban: mesin cadangan bawaan (provider blokir CORS)"
+      : "Jawaban: panggilan langsung saja (cadangan mati)");
 }
+syncEngineChip();
 $("fallbackToggle").addEventListener("change", function(){
   settings.fallback = $("fallbackToggle").checked;
   save(LS.settings, settings); syncEngineChip();
 });
+$("bridgeToggle").addEventListener("change", function(){
+  settings.bridge = $("bridgeToggle").checked;
+  save(LS.settings, settings); syncEngineChip();
+});
 $("btnClearDone").addEventListener("click", function(){
-  tasks = tasks.filter(function(t){ return t.status==="CLAIM"; });
+  tasks = tasks.filter(function(t){ return t.status==="CLAIM" || t.status==="MENUNGGU"; });
   save(LS.tasks, tasks); renderTasks();
 });
 
@@ -1098,8 +1225,9 @@ $("btnReset").addEventListener("click", function(){
   clearTimeout(resetTimer); resetArmed = false; $("btnReset").textContent = "Reset data";
   Object.keys(LS).forEach(function(k){ try{ localStorage.removeItem(LS[k]); }catch(e){} });
   personas = ensureIdentity(defaultPersonas());
-  messages = seedMessages(); tasks = []; settings = { fallback:true };
+  messages = seedMessages(); tasks = []; settings = { fallback:true, bridge:true };
   $("fallbackToggle").checked = true;
+  $("bridgeToggle").checked = true;
   persistAll(); syncEngineChip(); renderAll();
 });
 
