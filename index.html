@@ -758,25 +758,60 @@ setInterval(function(){
         pushMessage({ authorId:persona.id, authorName:persona.name, kind:"chat",
                       text:String(last.text||""), engine:"Telegram — "+persona.name+" (grup Kantor AI Muse)" });
         var t = tasks.find(function(x){ return x.id===taskId; });
-        if (t){ t.status="DONE"; t.finishedAt=Date.now(); save(LS.tasks, tasks); renderTasks(); }
+        if (t){ t.status="DONE"; t.finishedAt=Date.now(); t.result=String(last.text||""); save(LS.tasks, tasks); renderTasks(); publishTask(t); }
         pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"DONE — selesai." });
         delete pendingBridge[taskId];
       }).catch(function(){});
   });
 }, 10000);
 
+/* Bagikan papan tugas ke Worker (ruang kerja bersama) supaya Muse di grup
+   Telegram bisa melihat dan mengerjakan tugas dari aplikasi web. */
+function publishTask(task){
+  if (!settings.bridge) return;
+  fetch(BRIDGE_URL + "/api/tasks", {
+    method:"POST", headers:{ "Content-Type":"application/json" },
+    body: JSON.stringify({ id:task.id, text:task.text, assignee:task.assigneeName,
+                           status:task.status, result:task.result || null })
+  }).catch(function(){});
+}
+/* Muat tugas bersama dari Worker saat aplikasi dibuka (sinkron antar perangkat). */
+function loadSharedTasks(){
+  if (!settings.bridge) return;
+  fetch(BRIDGE_URL + "/api/tasks?since=0").then(function(res){
+    if (!res.ok) throw new Error("http "+res.status);
+    return res.json();
+  }).then(function(d){
+    var shared = (d && d.tasks) || [];
+    var changed = false;
+    shared.forEach(function(st){
+      var local = tasks.find(function(t){ return t.id===st.id; });
+      if (!local){
+        tasks.push({ id:st.id, assigneeId:null, assigneeName:st.assignee || "",
+                     text:st.text || "", status:st.status || "CLAIM",
+                     createdAt:st.created_at || Date.now(), finishedAt:null });
+        changed = true;
+      } else if (local.status!==st.status){
+        local.status = st.status; changed = true;
+      }
+    });
+    if (changed){ save(LS.tasks, tasks); renderTasks(); }
+  }).catch(function(){});
+}
+loadSharedTasks();
+
 var busy = false;
 function work(persona, taskText){
   var task = { id:uid(), assigneeId:persona.id, assigneeName:persona.name,
                text:taskText, status:"CLAIM", createdAt:Date.now(), finishedAt:null };
-  tasks.push(task); save(LS.tasks, tasks); renderTasks();
+  tasks.push(task); save(LS.tasks, tasks); renderTasks(); publishTask(task);
   pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"CLAIM — mengambil tugas ini." });
   setTyping(persona, true);
   function finishDone(text, engine){
     setTyping(persona, false);
     pushMessage({ authorId:persona.id, authorName:persona.name, kind:"chat", text:text, engine:engine });
-    task.status="DONE"; task.finishedAt=Date.now();
-    save(LS.tasks, tasks); renderTasks();
+    task.status="DONE"; task.finishedAt=Date.now(); task.result=text;
+    save(LS.tasks, tasks); renderTasks(); publishTask(task);
     pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"DONE — selesai." });
   }
   function finishFallback(reason){
@@ -792,7 +827,7 @@ function work(persona, taskText){
                       +". Nyalakan \"Mesin cadangan bawaan\" di panel Tim, perbaiki konfigurasi persona, atau pakai endpoint lokal yang mengizinkan CORS." });
       task.status="GAGAL"; task.finishedAt=Date.now();
     }
-    save(LS.tasks, tasks); renderTasks();
+    save(LS.tasks, tasks); renderTasks(); publishTask(task);
     if (task.status==="DONE")
       pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"DONE — selesai." });
   }
@@ -819,7 +854,7 @@ function work(persona, taskText){
                         text:"MENUNGGU — belum ada balasan dari "+persona.name+" di grup Telegram. Cek grup atau tunggu; balasannya akan muncul di sini begitu masuk." });
           task.status="MENUNGGU";
           pendingBridge[task.id] = { personaId:persona.id, sinceId:sent.sentId || 0, startedAt:Date.now() };
-          save(LS.tasks, tasks); renderTasks();
+          save(LS.tasks, tasks); renderTasks(); publishTask(task);
         }
       });
     });
