@@ -78,8 +78,9 @@
   .task .t-who{font-weight:700;font-size:13px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .task .t-text{font-size:13px;color:var(--muted);margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
   .task .t-time{font-size:11.5px;color:var(--muted);margin-top:4px}
+  .task .t-result{font-size:13px;margin-top:6px;padding-top:6px;border-top:1px dashed var(--line);white-space:pre-wrap;word-break:break-word}
   .pill{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;font-weight:800;letter-spacing:.05em;border-radius:999px;padding:2px 9px;border:1px solid currentColor}
-  .pill.CLAIM{color:var(--claim)} .pill.DONE{color:var(--done)} .pill.GAGAL{color:var(--gagal)}
+  .pill.CLAIM{color:var(--claim)} .pill.DONE{color:var(--done)} .pill.GAGAL{color:var(--gagal)} .pill.MENUNGGU{color:var(--claim)} .pill.KIRIM{color:var(--muted)}
   .empty{color:var(--muted);font-size:13px}
   .side-foot{padding:12px 16px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
   .side-foot .row{display:flex;gap:8px}
@@ -575,6 +576,7 @@ function renderTasks(){
     return '<div class="task"><div class="t-top"><span class="t-who">'+esc(t.assigneeName)+'</span>'
       + '<span class="pill '+esc(t.status)+'">'+esc(t.status)+'</span></div>'
       + '<div class="t-text">'+esc(t.text)+'</div>'
+      + (t.result ? '<div class="t-result">'+esc(t.result)+'</div>' : '')
       + '<div class="t-time">'+fmtTime(t.createdAt)+(t.finishedAt ? " → "+fmtTime(t.finishedAt) : "")+'</div></div>';
   }).join("") : '<p class="empty">Belum ada tugas. Kirim perintah di chat — tugas yang diambil anggota tercatat CLAIM di sini, lalu berubah DONE saat selesai.</p>';
   var claiming = tasks.some(function(t){ return t.status==="CLAIM"; });
@@ -590,7 +592,7 @@ function renderMessages(){
     var cls = "msg" + (m.authorId==="redy" ? " mine" : "") + (m.kind==="status" ? " status" : "") + (m.kind==="warn" ? " warn" : "");
     var pill = "";
     if (m.kind==="status"){
-      var st = /^CLAIM/.test(m.text) ? "CLAIM" : (/^DONE/.test(m.text) ? "DONE" : "GAGAL");
+      var st = /^CLAIM/.test(m.text) ? "CLAIM" : (/^DONE/.test(m.text) ? "DONE" : (/^MENUNGGU/.test(m.text) ? "MENUNGGU" : (/^Terkirim/.test(m.text) ? "KIRIM" : "GAGAL")));
       pill = ' <span class="pill '+st+'">'+st+'</span>';
     }
     return '<div class="'+cls+'">'
@@ -789,12 +791,26 @@ setInterval(function(){
         var list = (d && d.messages) || [];
         if (!list.length) return;
         var last = list[list.length-1];
-        pushMessage({ authorId:persona.id, authorName:persona.name, kind:"chat",
-                      text:String(last.text||""), engine:"Telegram — "+persona.name+" (grup Kantor AI Muse)" });
+        var replyText = String(last.text||"");
+        /* CLAIM bukan jawaban: jangan tutup tugas. Terus pantau sampai
+           jawaban asli datang (naikkan sinceId supaya CLAIM yang sama
+           tidak diproses berulang). */
+        var isClaim = /^CLAIM\b/i.test(replyText.trim());
+        var dup = messages.slice(-5).some(function(m){ return m.authorId===persona.id && m.text===replyText && m.kind==="chat"; });
+        if (!dup) pushMessage({ authorId:persona.id, authorName:persona.name, kind:"chat",
+                      text:replyText, engine:"Telegram — "+persona.name+" (grup Kantor AI Muse)" });
         var t = tasks.find(function(x){ return x.id===taskId; });
-        if (t){ t.status="DONE"; t.finishedAt=Date.now(); t.result=String(last.text||""); save(LS.tasks, tasks); renderTasks(); publishTask(t); }
-        pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"DONE — selesai." });
-        delete pendingBridge[taskId];
+        if (t){
+          if (isClaim){
+            t.status="CLAIM"; t.claimNote=replyText; save(LS.tasks, tasks); renderTasks(); publishTask(t);
+            pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"CLAIM — mengambil tugas ini." });
+            if (last.id != null) p.sinceId = last.id;
+          } else {
+            t.status="DONE"; t.finishedAt=Date.now(); t.result=replyText; save(LS.tasks, tasks); renderTasks(); publishTask(t);
+            pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"DONE — selesai." });
+            delete pendingBridge[taskId];
+          }
+        } else if (!isClaim){ delete pendingBridge[taskId]; }
       }).catch(function(){});
   });
 }, 10000);
@@ -831,15 +847,24 @@ function loadPcServerTasks(){
     var changed = false;
     shared.forEach(function(st){
       var local = tasks.find(function(t){ return t.id===st.id; });
+      /* Hasil yang diawali CLAIM bukan jawaban asli: tugas tetap CLAIM
+         (jangan ditutup DONE), simpan teksnya sebagai catatan klaim. */
+      var isClaimResult = st.status==="DONE" && st.result && /^CLAIM\b/i.test(String(st.result).trim());
+      var effStatus = isClaimResult ? "CLAIM" : (st.status || "CLAIM");
       if (!local){
         tasks.push({ id:st.id, assigneeId:null, assigneeName:st.assignee || "",
-                     text:st.text || "", status:st.status || "CLAIM",
+                     text:st.text || "", status:effStatus,
                      createdAt:st.createdAt || Date.now(), finishedAt:null,
-                     result:st.result || null });
+                     result: isClaimResult ? null : (st.result || null),
+                     claimNote: isClaimResult ? String(st.result) : null });
         changed = true;
       } else {
-        if (local.status!==st.status){ local.status = st.status; changed = true; }
-        if (st.result && local.result!==st.result){
+        if (local.status!==effStatus){ local.status = effStatus; changed = true; }
+        if (isClaimResult){
+          if (local.result){ local.result = null; changed = true; }
+          if (local.finishedAt){ local.finishedAt = null; changed = true; }
+          if (local.claimNote !== st.result){ local.claimNote = String(st.result); changed = true; }
+        } else if (st.result && local.result!==st.result){
           local.result = st.result;
           if (st.status==="DONE" && !local.finishedAt) local.finishedAt = Date.now();
           changed = true;
