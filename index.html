@@ -244,6 +244,10 @@
           <input type="url" id="sgUrl" placeholder="URL SSE SuperGateway, mis. https://muse-mcp.redy.web.id"
                  style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)" />
         </div>
+        <div style="margin:6px 2px 0;display:flex;gap:8px;align-items:center">
+          <span class="note" id="sgStatus" style="flex:1">Status: belum dicek.</span>
+          <button class="btn small" id="btnSgCheck" type="button">Cek koneksi</button>
+        </div>
         <p class="note" style="margin:8px 2px 0">SuperGateway jadi jalur utama ke Muse: aplikasi memanggil tool <span class="mono">muse_chat</span> lewat SSE (MCP server di PC + Cloudflared). Isi URL SSE-nya dulu, lalu nyalakan toggle. Kalau SuperGateway mati / tidak terjangkau, aplikasi otomatis lanjut ke jembatan Telegram, lalu mesin cadangan.</p>
         <p class="note" style="margin:8px 2px 0">Kalau jembatan Telegram aktif, pesan ke ManyMuse / MM1 / MM2 / MM3 diteruskan ke grup Telegram lewat bot Kantor AI Bridge, dan balasan Muse yang asli tampil di chat ini. Provider Meta &amp; Bansos memblokir panggilan langsung dari browser (CORS), jadi kalau jembatan mati, persona menjawab lewat mesin cadangan bawaan yang diberi label jelas di chat.</p>
       </section>
@@ -807,15 +811,20 @@ function loadSharedTasks(){
     if (changed){ save(LS.tasks, tasks); renderTasks(); }
   }).catch(function(){});
 }
-/* SuperGateway (MCP over SSE): panggil tool muse_chat di MCP server Kantor.
-   Alur transport SSE: GET {base}/sse -> event "endpoint" berisi URL POST,
-   kirim JSON-RPC ke endpoint itu, balasan datang lewat event "message". */
-function supergatewayCall(persona, taskText){
+/* SuperGateway (MCP over SSE) — versi andal:
+   - endpoint hanya dipakai sekali (abaikan event endpoint ulang saat reconnect),
+   - putus di tengah jalan langsung gagal cepat (tidak menunggu timeout penuh),
+   - retry 1x HANYA kalau permintaan belum sempat terkirim (hindari jawaban
+     ganda dari Muse); kalau sudah terkirim lalu gagal, langsung lanjut ke
+     jembatan Telegram tanpa retry,
+   - timeout per percobaan 60 dtk (koneksi mati gagal dalam 1-2 dtk). */
+var sgOnline = null; // true = terhubung, false = tidak terjangkau, null = belum dicek
+function supergatewayCallOnce(persona, taskText){
   return new Promise(function(resolve){
     var base = (settings.supergatewayUrl || "").replace(/\/+$/, "");
-    if (!base) return resolve({ ok:false, reason:"URL SuperGateway belum diisi." });
-    var es = null, endpoint = null, settled = false;
-    var timer = setTimeout(function(){ done({ ok:false, reason:"SuperGateway tidak menjawab (timeout 120 dtk)." }); }, 120000);
+    if (!base) return resolve({ ok:false, reason:"URL SuperGateway belum diisi.", retryable:false });
+    var es = null, endpoint = null, settled = false, endpointUsed = false, sentRequest = false;
+    var timer = setTimeout(function(){ done({ ok:false, reason:"SuperGateway tidak menjawab (timeout 60 dtk).", retryable:false }); }, 60000);
     function cleanup(){ clearTimeout(timer); try{ if (es) es.close(); }catch(e){} }
     function done(r){ if (settled) return; settled = true; cleanup(); resolve(r); }
     var msgId = 1, pending = {};
@@ -823,6 +832,7 @@ function supergatewayCall(persona, taskText){
       var id = msgId++;
       return new Promise(function(res, rej){
         pending[id] = res;
+        sentRequest = true;
         fetch(endpoint, { method:"POST", headers:{ "Content-Type":"application/json" },
           body: JSON.stringify({ jsonrpc:"2.0", id:id, method:method, params:params }) })
           .catch(function(e){ delete pending[id]; rej(e); });
@@ -831,11 +841,13 @@ function supergatewayCall(persona, taskText){
     try {
       es = new EventSource(base + "/sse");
     } catch (e) {
-      return done({ ok:false, reason:"Tidak bisa membuka SSE SuperGateway: " + (e && e.message ? e.message : e) });
+      return done({ ok:false, reason:"Tidak bisa membuka SSE SuperGateway: " + (e && e.message ? e.message : e), retryable:true });
     }
     es.addEventListener("endpoint", function(ev){
+      if (endpointUsed) return; // abaikan endpoint ulang (reconnect EventSource)
+      endpointUsed = true;
       var ep = (ev.data || "").trim();
-      if (!ep) return done({ ok:false, reason:"SuperGateway tidak mengirim endpoint SSE." });
+      if (!ep) return done({ ok:false, reason:"SuperGateway tidak mengirim endpoint SSE.", retryable:true });
       endpoint = ep.indexOf("http") === 0 ? ep : base + ep;
       sendRpc("initialize", { protocolVersion:"2024-11-05", capabilities:{},
               clientInfo:{ name:"kantor-ai-web", version:"1.0.0" } })
@@ -845,11 +857,12 @@ function supergatewayCall(persona, taskText){
         })
         .then(function(r){
           var content = r && r.content && r.content[0] && r.content[0].text;
-          if (r && r.isError) return done({ ok:false, reason: content || "Muse menolak via SuperGateway." });
-          if (!content) return done({ ok:false, reason:"SuperGateway tidak mengembalikan jawaban." });
+          if (r && r.isError) return done({ ok:false, reason: content || "Muse menolak via SuperGateway.", retryable:false });
+          if (!content) return done({ ok:false, reason:"SuperGateway tidak mengembalikan jawaban.", retryable:false });
+          sgOnline = true; syncEngineChip();
           done({ ok:true, text: content });
         })
-        .catch(function(e){ done({ ok:false, reason:"SuperGateway gagal: " + (e && e.message ? e.message : e) }); });
+        .catch(function(e){ sgOnline = false; syncEngineChip(); done({ ok:false, reason:"SuperGateway gagal: " + (e && e.message ? e.message : e), retryable:!sentRequest }); });
     });
     es.addEventListener("message", function(ev){
       var data;
@@ -861,8 +874,45 @@ function supergatewayCall(persona, taskText){
       }
     });
     es.onerror = function(){
-      if (!endpoint) done({ ok:false, reason:"Tidak bisa terhubung ke SuperGateway (cek URL / Cloudflared)." });
+      sgOnline = false; syncEngineChip();
+      if (!endpoint){
+        done({ ok:false, reason:"Tidak bisa terhubung ke SuperGateway (cek URL / Cloudflared).", retryable:true });
+      } else {
+        // putus di tengah permintaan: gagal cepat, jangan tunggu timeout
+        done({ ok:false, reason:"Koneksi SuperGateway putus di tengah jalan.", retryable:false });
+      }
     };
+  });
+}
+function supergatewayCall(persona, taskText){
+  return supergatewayCallOnce(persona, taskText).then(function(r){
+    if (r.ok || !r.retryable) return r;
+    // retry 1x untuk gangguan sesaat (misal tunnel baru reconnect)
+    return new Promise(function(res){ setTimeout(function(){ res(supergatewayCallOnce(persona, taskText)); }, 1000); });
+  });
+}
+/* Cek kesehatan SuperGateway: buka SSE, tunggu event endpoint, tutup. */
+function checkSupergateway(){
+  var base = (settings.supergatewayUrl || "").replace(/\/+$/, "");
+  var el = $("sgStatus");
+  if (!base){ sgOnline = null; if (el) el.textContent = "Status: URL belum diisi."; syncEngineChip(); return Promise.resolve(false); }
+  if (el) el.textContent = "Status: mengecek…";
+  return new Promise(function(resolve){
+    var es, doneFlag = false;
+    var timer = setTimeout(function(){ finish(false, "tidak menjawab (timeout 10 dtk)"); }, 10000);
+    function finish(ok, note){
+      if (doneFlag) return; doneFlag = true;
+      clearTimeout(timer); try{ if (es) es.close(); }catch(e){}
+      sgOnline = ok;
+      if (el) el.textContent = "Status: " + (ok ? "Terhubung ✓" : "Tidak terjangkau — " + note);
+      syncEngineChip();
+      resolve(ok);
+    }
+    try {
+      es = new EventSource(base + "/sse");
+    } catch (e) { return finish(false, "tidak bisa membuka SSE"); }
+    es.addEventListener("endpoint", function(){ finish(true, ""); });
+    es.onerror = function(){ finish(false, "tidak bisa terhubung (cek URL / Cloudflared)"); };
   });
 }
 loadSharedTasks();
@@ -1294,13 +1344,17 @@ $("bridgeToggle").checked = settings.bridge;
 $("sgToggle").checked = !!settings.supergateway;
 $("sgUrl").value = settings.supergatewayUrl || "";
 function syncEngineChip(){
-  $("engineChip").textContent = settings.supergateway
-    ? "Jawaban: Muse asli via SuperGateway (MCP)"
-    : (settings.bridge
-      ? "Jawaban: Muse asli via jembatan Telegram (grup Kantor AI Muse)"
-      : (settings.fallback
-        ? "Jawaban: mesin cadangan bawaan (provider blokir CORS)"
-        : "Jawaban: panggilan langsung saja (cadangan mati)"));
+  if (settings.supergateway){
+    $("engineChip").textContent = (typeof sgOnline !== "undefined" && sgOnline === false)
+      ? "SuperGateway tidak terjangkau — pakai jembatan Telegram"
+      : "Jawaban: Muse asli via SuperGateway (MCP)";
+  } else if (settings.bridge){
+    $("engineChip").textContent = "Jawaban: Muse asli via jembatan Telegram (grup Kantor AI Muse)";
+  } else if (settings.fallback){
+    $("engineChip").textContent = "Jawaban: mesin cadangan bawaan (provider blokir CORS)";
+  } else {
+    $("engineChip").textContent = "Jawaban: panggilan langsung saja (cadangan mati)";
+  }
 }
 syncEngineChip();
 $("fallbackToggle").addEventListener("change", function(){
@@ -1314,11 +1368,16 @@ $("bridgeToggle").addEventListener("change", function(){
 $("sgToggle").addEventListener("change", function(){
   settings.supergateway = $("sgToggle").checked;
   save(LS.settings, settings); syncEngineChip();
+  if (settings.supergateway) checkSupergateway();
 });
 $("sgUrl").addEventListener("change", function(){
   settings.supergatewayUrl = $("sgUrl").value.trim();
   save(LS.settings, settings);
+  if (settings.supergateway) checkSupergateway();
 });
+$("btnSgCheck").addEventListener("click", function(){ checkSupergateway(); });
+/* Cek kesehatan SuperGateway saat aplikasi dibuka (kalau toggle aktif). */
+if (settings.supergateway && settings.supergatewayUrl) setTimeout(checkSupergateway, 500);
 $("btnClearDone").addEventListener("click", function(){
   tasks = tasks.filter(function(t){ return t.status==="CLAIM" || t.status==="MENUNGGU"; });
   save(LS.tasks, tasks); renderTasks();
