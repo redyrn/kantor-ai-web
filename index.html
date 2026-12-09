@@ -249,6 +249,19 @@
           <button class="btn small" id="btnSgCheck" type="button">Cek koneksi</button>
         </div>
         <p class="note" style="margin:8px 2px 0">SuperGateway jadi jalur utama ke Muse: aplikasi memanggil tool <span class="mono">muse_chat</span> lewat SSE (MCP server di PC + Cloudflared). Isi URL SSE-nya dulu, lalu nyalakan toggle. Kalau SuperGateway mati / tidak terjangkau, aplikasi otomatis lanjut ke jembatan Telegram, lalu mesin cadangan.</p>
+        <div class="switch-row" style="margin-top:10px">
+          <label for="pcToggle">Server PC (perantara ke 4 Muse Telegram)</label>
+          <input type="checkbox" id="pcToggle" />
+        </div>
+        <div style="margin:6px 2px 0">
+          <input type="url" id="pcUrl" placeholder="URL Server PC, mis. https://kantor-pc.redy.web.id"
+                 style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)" />
+        </div>
+        <div style="margin:6px 2px 0;display:flex;gap:8px;align-items:center">
+          <span class="note" id="pcStatus" style="flex:1">Status: belum dicek.</span>
+          <button class="btn small" id="btnPcCheck" type="button">Cek koneksi</button>
+        </div>
+        <p class="note" style="margin:8px 2px 0">Server PC (<span class="mono">kantor-pc-server.js</span>, Node.js di PC Redy + Cloudflared) adalah perantara ke keempat Muse Telegram: tugas dari aplikasi ini dikirim ke Server PC, para Muse mengambil tugas dan mengirim hasil lewat sana (setelah dikirimi prompt untuk nyambung). Isi URL-nya, nyalakan toggle, dan kirim prompt-nya ke grup Telegram. Kalau Server PC mati, tugas tetap tersimpan lokal di aplikasi ini.</p>
         <p class="note" style="margin:8px 2px 0">Kalau jembatan Telegram aktif, pesan ke ManyMuse / MM1 / MM2 / MM3 diteruskan ke grup Telegram lewat bot Kantor AI Bridge, dan balasan Muse yang asli tampil di chat ini. Provider Meta &amp; Bansos memblokir panggilan langsung dari browser (CORS), jadi kalau jembatan mati, persona menjawab lewat mesin cadangan bawaan yang diberi label jelas di chat.</p>
       </section>
       <section class="side-sec sec-tasks">
@@ -501,9 +514,17 @@ function ensureIdentity(personas){
 var personas = ensureIdentity(load(LS.personas, defaultPersonas));
 var messages = load(LS.messages, seedMessages);
 var tasks = load(LS.tasks, function(){ return []; });
-var settings = load(LS.settings, function(){ return { fallback:true, bridge:true, supergateway:false, supergatewayUrl:"" }; });
+var settings = load(LS.settings, function(){ return { fallback:true, bridge:true, supergateway:false, supergatewayUrl:"", pcServer:false, pcServerUrl:"" }; });
 if (typeof settings.fallback !== "boolean") settings.fallback = true;
 if (typeof settings.bridge !== "boolean") settings.bridge = true;
+if (typeof settings.pcServer !== "boolean") settings.pcServer = false;
+if (typeof settings.pcServerUrl !== "string") settings.pcServerUrl = "";
+
+/* Server PC (kantor-pc-server.js, Node.js di PC Redy, diexpose Cloudflared):
+   perantara antara aplikasi web dan keempat Muse Telegram. Web app mengirim
+   tugas ke sini; para Muse (yang dikirimi prompt untuk nyambung ke URL ini)
+   mengambil tugas dan mengirim hasil ke sini. */
+var PC_SERVER_URL = function(){ return (settings.pcServerUrl || "").replace(/\/+$/, ""); };
 
 /* Jembatan Telegram: Worker yang meneruskan pesan web ke grup Kantor AI Muse
    dan mengembalikan balasan Muse yang asli. Hanya 4 persona bawaan yang punya
@@ -781,12 +802,70 @@ setInterval(function(){
 /* Bagikan papan tugas ke Worker (ruang kerja bersama) supaya Muse di grup
    Telegram bisa melihat dan mengerjakan tugas dari aplikasi web. */
 function publishTask(task){
-  if (!settings.bridge) return;
-  fetch(BRIDGE_URL + "/api/tasks", {
-    method:"POST", headers:{ "Content-Type":"application/json" },
-    body: JSON.stringify({ id:task.id, text:task.text, assignee:task.assigneeName,
-                           status:task.status, result:task.result || null })
+  if (settings.bridge){
+    fetch(BRIDGE_URL + "/api/tasks", {
+      method:"POST", headers:{ "Content-Type":"application/json" },
+      body: JSON.stringify({ id:task.id, text:task.text, assignee:task.assigneeName,
+                             status:task.status, result:task.result || null })
+    }).catch(function(){});
+  }
+  /* Server PC: perantara ke keempat Muse Telegram (yang dikirimi prompt
+     untuk nyambung ke URL ini). Tugas dikirim ke sana juga. */
+  if (settings.pcServer && PC_SERVER_URL()){
+    fetch(PC_SERVER_URL() + "/api/tasks", {
+      method:"POST", headers:{ "Content-Type":"application/json" },
+      body: JSON.stringify({ id:task.id, text:task.text, assignee:task.assigneeName,
+                             status:task.status, result:task.result || null })
+    }).catch(function(){});
+  }
+}
+/* Muat tugas dari Server PC (hasil kerja para Muse) dan gabungkan ke papan
+   tugas lokal. Dipanggil saat aplikasi dibuka dan tiap 10 detik. */
+function loadPcServerTasks(){
+  if (!settings.pcServer || !PC_SERVER_URL()) return;
+  fetch(PC_SERVER_URL() + "/api/tasks").then(function(res){
+    if (!res.ok) throw new Error("http "+res.status);
+    return res.json();
+  }).then(function(d){
+    var shared = (d && d.tasks) || [];
+    var changed = false;
+    shared.forEach(function(st){
+      var local = tasks.find(function(t){ return t.id===st.id; });
+      if (!local){
+        tasks.push({ id:st.id, assigneeId:null, assigneeName:st.assignee || "",
+                     text:st.text || "", status:st.status || "CLAIM",
+                     createdAt:st.createdAt || Date.now(), finishedAt:null,
+                     result:st.result || null });
+        changed = true;
+      } else {
+        if (local.status!==st.status){ local.status = st.status; changed = true; }
+        if (st.result && local.result!==st.result){
+          local.result = st.result;
+          if (st.status==="DONE" && !local.finishedAt) local.finishedAt = Date.now();
+          changed = true;
+        }
+      }
+    });
+    if (changed){ save(LS.tasks, tasks); renderTasks(); }
   }).catch(function(){});
+}
+/* Cek kesehatan Server PC: GET /api/health, tampilkan status di panel Tim. */
+var pcOnline = null; // true = terhubung, false = tidak terjangkau, null = belum dicek
+function checkPcServer(){
+  var el = $("pcStatus");
+  var base = PC_SERVER_URL();
+  if (!base){ if (el) el.textContent = "Status: isi URL Server PC dulu."; pcOnline = null; return; }
+  if (el) el.textContent = "Status: mengecek…";
+  fetch(base + "/api/health").then(function(res){
+    if (!res.ok) throw new Error("http "+res.status);
+    return res.json();
+  }).then(function(d){
+    pcOnline = true;
+    if (el) el.textContent = "Status: Terhubung ✓ (" + ((d && d.tasks) || 0) + " tugas di server).";
+  }).catch(function(){
+    pcOnline = false;
+    if (el) el.textContent = "Status: Tidak terjangkau — cek PC & Cloudflared.";
+  });
 }
 /* Muat tugas bersama dari Worker saat aplikasi dibuka (sinkron antar perangkat). */
 function loadSharedTasks(){
@@ -916,6 +995,9 @@ function checkSupergateway(){
   });
 }
 loadSharedTasks();
+loadPcServerTasks();
+/* Poll Server PC tiap 10 detik: ambil hasil kerja para Muse. */
+setInterval(loadPcServerTasks, 10000);
 
 var busy = false;
 function work(persona, taskText){
@@ -1343,6 +1425,8 @@ $("fallbackToggle").checked = settings.fallback;
 $("bridgeToggle").checked = settings.bridge;
 $("sgToggle").checked = !!settings.supergateway;
 $("sgUrl").value = settings.supergatewayUrl || "";
+$("pcToggle").checked = !!settings.pcServer;
+$("pcUrl").value = settings.pcServerUrl || "";
 function syncEngineChip(){
   if (settings.supergateway){
     $("engineChip").textContent = (typeof sgOnline !== "undefined" && sgOnline === false)
@@ -1378,6 +1462,19 @@ $("sgUrl").addEventListener("change", function(){
 $("btnSgCheck").addEventListener("click", function(){ checkSupergateway(); });
 /* Cek kesehatan SuperGateway saat aplikasi dibuka (kalau toggle aktif). */
 if (settings.supergateway && settings.supergatewayUrl) setTimeout(checkSupergateway, 500);
+$("pcToggle").addEventListener("change", function(){
+  settings.pcServer = $("pcToggle").checked;
+  save(LS.settings, settings);
+  if (settings.pcServer){ checkPcServer(); loadPcServerTasks(); }
+});
+$("pcUrl").addEventListener("change", function(){
+  settings.pcServerUrl = $("pcUrl").value.trim();
+  save(LS.settings, settings);
+  if (settings.pcServer) checkPcServer();
+});
+$("btnPcCheck").addEventListener("click", function(){ checkPcServer(); });
+/* Cek kesehatan Server PC saat aplikasi dibuka (kalau toggle aktif). */
+if (settings.pcServer && settings.pcServerUrl) setTimeout(checkPcServer, 500);
 $("btnClearDone").addEventListener("click", function(){
   tasks = tasks.filter(function(t){ return t.status==="CLAIM" || t.status==="MENUNGGU"; });
   save(LS.tasks, tasks); renderTasks();
