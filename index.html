@@ -8,18 +8,18 @@
 <title>Kantor AI Web</title>
 <style>
   :root{
-    --bg:#edf1ee; --panel:#ffffff; --panel2:#f4f7f5; --ink:#17211c; --muted:#5d6d64;
-    --line:#d8e0da; --accent:#0c7a55; --accent-ink:#ffffff; --amber:#b45309;
-    --claim:#b45309; --done:#0c7a55; --gagal:#b91c1c; --chip:#e7efe9;
-    --bubble:#ffffff; --mine:#0c7a55; --mine-ink:#ffffff; --shadow:0 10px 34px rgba(18,38,28,.16);
+    --bg:#eef4f1; --panel:#ffffff; --panel2:#f0f7f3; --ink:#0f1f18; --muted:#5a6b62;
+    --line:#d5e2da; --accent:#0e9e7a; --accent-ink:#ffffff; --amber:#b45309;
+    --claim:#b45309; --done:#0e9e7a; --gagal:#b91c1c; --chip:#e3f2ec;
+    --bubble:#ffffff; --mine:#1ac39a; --mine-ink:#0b0b0b; --shadow:0 10px 34px rgba(18,38,28,.16);
     --radius:14px;
   }
   @media (prefers-color-scheme: dark){
     :root{
-      --bg:#0d1411; --panel:#16201b; --panel2:#1b2821; --ink:#e8f0ea; --muted:#9db3a6;
-      --line:#2a3a31; --accent:#2fbf8f; --accent-ink:#06231a; --amber:#f5b544;
-      --claim:#f5b544; --done:#2fbf8f; --gagal:#fb7185; --chip:#1f2f27;
-      --bubble:#1b2821; --mine:#0c7a55; --mine-ink:#ffffff; --shadow:0 10px 34px rgba(0,0,0,.5);
+      --bg:#101010; --panel:#171717; --panel2:#1e1e1e; --ink:#f2f2f2; --muted:#8a8a8a;
+      --line:#2a2a2a; --accent:#1bd9a8; --accent-ink:#0b0b0b; --amber:#f5b544;
+      --claim:#f5b544; --done:#1bd9a8; --gagal:#fb7185; --chip:#14201c;
+      --bubble:#1e1e1e; --mine:#1ac39a; --mine-ink:#0b0b0b; --shadow:0 10px 34px rgba(0,0,0,.5);
     }
   }
   *{box-sizing:border-box}
@@ -588,7 +588,7 @@ function renderMessages(){
     if (m.kind==="system")
       return '<div class="msg system"><div class="text">'+mdLite(m.text)+'</div></div>';
     var p = personaById(m.authorId);
-    var color = m.authorId==="redy" ? "#e7efe9" : (p ? p.color : "#cbd5d1");
+    var color = m.authorId==="redy" ? "#1ac39a" : (p ? p.color : "#cbd5d1");
     var cls = "msg" + (m.authorId==="redy" ? " mine" : "") + (m.kind==="status" ? " status" : "") + (m.kind==="warn" ? " warn" : "");
     var pill = "";
     if (m.kind==="status"){
