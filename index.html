@@ -236,6 +236,15 @@
           <label for="bridgeToggle">Jembatan Telegram (grup Kantor AI Muse)</label>
           <input type="checkbox" id="bridgeToggle" checked />
         </div>
+        <div class="switch-row">
+          <label for="sgToggle">SuperGateway (Muse langsung via MCP)</label>
+          <input type="checkbox" id="sgToggle" />
+        </div>
+        <div style="margin:6px 2px 0">
+          <input type="url" id="sgUrl" placeholder="URL SSE SuperGateway, mis. https://muse-mcp.redy.web.id"
+                 style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)" />
+        </div>
+        <p class="note" style="margin:8px 2px 0">SuperGateway jadi jalur utama ke Muse: aplikasi memanggil tool <span class="mono">muse_chat</span> lewat SSE (MCP server di PC + Cloudflared). Isi URL SSE-nya dulu, lalu nyalakan toggle. Kalau SuperGateway mati / tidak terjangkau, aplikasi otomatis lanjut ke jembatan Telegram, lalu mesin cadangan.</p>
         <p class="note" style="margin:8px 2px 0">Kalau jembatan Telegram aktif, pesan ke ManyMuse / MM1 / MM2 / MM3 diteruskan ke grup Telegram lewat bot Kantor AI Bridge, dan balasan Muse yang asli tampil di chat ini. Provider Meta &amp; Bansos memblokir panggilan langsung dari browser (CORS), jadi kalau jembatan mati, persona menjawab lewat mesin cadangan bawaan yang diberi label jelas di chat.</p>
       </section>
       <section class="side-sec sec-tasks">
@@ -488,7 +497,7 @@ function ensureIdentity(personas){
 var personas = ensureIdentity(load(LS.personas, defaultPersonas));
 var messages = load(LS.messages, seedMessages);
 var tasks = load(LS.tasks, function(){ return []; });
-var settings = load(LS.settings, function(){ return { fallback:true, bridge:true }; });
+var settings = load(LS.settings, function(){ return { fallback:true, bridge:true, supergateway:false, supergatewayUrl:"" }; });
 if (typeof settings.fallback !== "boolean") settings.fallback = true;
 if (typeof settings.bridge !== "boolean") settings.bridge = true;
 
@@ -798,6 +807,64 @@ function loadSharedTasks(){
     if (changed){ save(LS.tasks, tasks); renderTasks(); }
   }).catch(function(){});
 }
+/* SuperGateway (MCP over SSE): panggil tool muse_chat di MCP server Kantor.
+   Alur transport SSE: GET {base}/sse -> event "endpoint" berisi URL POST,
+   kirim JSON-RPC ke endpoint itu, balasan datang lewat event "message". */
+function supergatewayCall(persona, taskText){
+  return new Promise(function(resolve){
+    var base = (settings.supergatewayUrl || "").replace(/\/+$/, "");
+    if (!base) return resolve({ ok:false, reason:"URL SuperGateway belum diisi." });
+    var es = null, endpoint = null, settled = false;
+    var timer = setTimeout(function(){ done({ ok:false, reason:"SuperGateway tidak menjawab (timeout 120 dtk)." }); }, 120000);
+    function cleanup(){ clearTimeout(timer); try{ if (es) es.close(); }catch(e){} }
+    function done(r){ if (settled) return; settled = true; cleanup(); resolve(r); }
+    var msgId = 1, pending = {};
+    function sendRpc(method, params){
+      var id = msgId++;
+      return new Promise(function(res, rej){
+        pending[id] = res;
+        fetch(endpoint, { method:"POST", headers:{ "Content-Type":"application/json" },
+          body: JSON.stringify({ jsonrpc:"2.0", id:id, method:method, params:params }) })
+          .catch(function(e){ delete pending[id]; rej(e); });
+      });
+    }
+    try {
+      es = new EventSource(base + "/sse");
+    } catch (e) {
+      return done({ ok:false, reason:"Tidak bisa membuka SSE SuperGateway: " + (e && e.message ? e.message : e) });
+    }
+    es.addEventListener("endpoint", function(ev){
+      var ep = (ev.data || "").trim();
+      if (!ep) return done({ ok:false, reason:"SuperGateway tidak mengirim endpoint SSE." });
+      endpoint = ep.indexOf("http") === 0 ? ep : base + ep;
+      sendRpc("initialize", { protocolVersion:"2024-11-05", capabilities:{},
+              clientInfo:{ name:"kantor-ai-web", version:"1.0.0" } })
+        .then(function(){
+          return sendRpc("tools/call", { name:"muse_chat",
+            arguments:{ prompt: taskText, system: persona.role || "" } });
+        })
+        .then(function(r){
+          var content = r && r.content && r.content[0] && r.content[0].text;
+          if (r && r.isError) return done({ ok:false, reason: content || "Muse menolak via SuperGateway." });
+          if (!content) return done({ ok:false, reason:"SuperGateway tidak mengembalikan jawaban." });
+          done({ ok:true, text: content });
+        })
+        .catch(function(e){ done({ ok:false, reason:"SuperGateway gagal: " + (e && e.message ? e.message : e) }); });
+    });
+    es.addEventListener("message", function(ev){
+      var data;
+      try { data = JSON.parse(ev.data); } catch (e) { return; }
+      if (data && data.id !== undefined && pending[data.id]){
+        var fn = pending[data.id]; delete pending[data.id];
+        if (data.error) fn(Promise.reject(new Error(data.error.message || "MCP error")));
+        else fn(data.result);
+      }
+    });
+    es.onerror = function(){
+      if (!endpoint) done({ ok:false, reason:"Tidak bisa terhubung ke SuperGateway (cek URL / Cloudflared)." });
+    };
+  });
+}
 loadSharedTasks();
 
 var busy = false;
@@ -831,6 +898,18 @@ function work(persona, taskText){
     if (task.status==="DONE")
       pushMessage({ authorId:persona.id, authorName:persona.name, kind:"status", text:"DONE — selesai." });
   }
+  /* Jalur 0 — SuperGateway (Muse langsung via MCP). Jalur utama kalau aktif. */
+  if (settings.supergateway && settings.supergatewayUrl){
+    return supergatewayCall(persona, taskText).then(function(sg){
+      if (sg.ok) return finishDone(sg.text, "Muse asli via SuperGateway (MCP)");
+      /* SuperGateway tidak menjawab: lanjut ke jembatan Telegram / langsung. */
+      pushMessage({ authorId:persona.id, authorName:persona.name, kind:"warn",
+                    text:"SuperGateway tidak menjawab ("+sg.reason+") — lanjut ke jembatan Telegram / panggilan langsung." });
+      return bridgeOrDirect();
+    });
+  }
+  return bridgeOrDirect();
+  function bridgeOrDirect(){
   /* Jalur 1 — Jembatan Telegram (Muse asli di grup). */
   if (settings.bridge && PERSONA_TELEGRAM[persona.name]){
     return bridgeCall(persona, taskText).then(function(sent){
@@ -864,6 +943,7 @@ function work(persona, taskText){
     if (direct.ok) finishDone(direct.text, providerLabel(persona)+" (panggilan langsung dari browser)");
     else finishFallback(direct.reason);
   });
+  }
 }
 function runQueue(jobs){
   busy = true; updateSendState();
@@ -1211,12 +1291,16 @@ $("btnRevokeYes").addEventListener("click", function(){
 /* ---------------- pengaturan, export, reset ---------------- */
 $("fallbackToggle").checked = settings.fallback;
 $("bridgeToggle").checked = settings.bridge;
+$("sgToggle").checked = !!settings.supergateway;
+$("sgUrl").value = settings.supergatewayUrl || "";
 function syncEngineChip(){
-  $("engineChip").textContent = settings.bridge
-    ? "Jawaban: Muse asli via jembatan Telegram (grup Kantor AI Muse)"
-    : (settings.fallback
-      ? "Jawaban: mesin cadangan bawaan (provider blokir CORS)"
-      : "Jawaban: panggilan langsung saja (cadangan mati)");
+  $("engineChip").textContent = settings.supergateway
+    ? "Jawaban: Muse asli via SuperGateway (MCP)"
+    : (settings.bridge
+      ? "Jawaban: Muse asli via jembatan Telegram (grup Kantor AI Muse)"
+      : (settings.fallback
+        ? "Jawaban: mesin cadangan bawaan (provider blokir CORS)"
+        : "Jawaban: panggilan langsung saja (cadangan mati)"));
 }
 syncEngineChip();
 $("fallbackToggle").addEventListener("change", function(){
@@ -1226,6 +1310,14 @@ $("fallbackToggle").addEventListener("change", function(){
 $("bridgeToggle").addEventListener("change", function(){
   settings.bridge = $("bridgeToggle").checked;
   save(LS.settings, settings); syncEngineChip();
+});
+$("sgToggle").addEventListener("change", function(){
+  settings.supergateway = $("sgToggle").checked;
+  save(LS.settings, settings); syncEngineChip();
+});
+$("sgUrl").addEventListener("change", function(){
+  settings.supergatewayUrl = $("sgUrl").value.trim();
+  save(LS.settings, settings);
 });
 $("btnClearDone").addEventListener("click", function(){
   tasks = tasks.filter(function(t){ return t.status==="CLAIM" || t.status==="MENUNGGU"; });
@@ -1260,7 +1352,7 @@ $("btnReset").addEventListener("click", function(){
   clearTimeout(resetTimer); resetArmed = false; $("btnReset").textContent = "Reset data";
   Object.keys(LS).forEach(function(k){ try{ localStorage.removeItem(LS[k]); }catch(e){} });
   personas = ensureIdentity(defaultPersonas());
-  messages = seedMessages(); tasks = []; settings = { fallback:true, bridge:true };
+  messages = seedMessages(); tasks = []; settings = { fallback:true, bridge:true, supergateway:false, supergatewayUrl:"" };
   $("fallbackToggle").checked = true;
   $("bridgeToggle").checked = true;
   persistAll(); syncEngineChip(); renderAll();
